@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: cain-wallet-pool
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: WINDOW_HOURS
+        value: "24"
+      - key: MAX_WALLETS
+        value: "250000"
+      - key: ALLOWED_ORIGINS
+        value: "https://cain.finance,https://www.cain.finance"
+      - key: RPC_WS
+        sync: false
+      - key: SELF_PING_URL
+        sync: false
+      - key: API_KEY
+        sync: false
