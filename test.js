@@ -2,9 +2,12 @@
 // Run: npm test
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import http from "node:http";
+import fs from "node:fs";
 import { WebSocketServer } from "ws";
 
 process.env.POOL_NO_START = "1";
+for (const d of ["./data-test", "./data-test2"]) fs.rmSync(d, { recursive:true, force:true });   // no stale snapshots from earlier runs
 const { decodePump, decodeAmm, b58 } = await import("./server.js");
 
 let fails = 0;
@@ -87,7 +90,65 @@ try {
   ok(pre.status === 204, "CORS preflight answered");
   const c = await get("/wallets?limit=3&format=csv"); ok(typeof c.body === "string" && c.body.startsWith("address,") && c.body.trim().split("\n").length === 4, "CSV export");
   const bad = await get("/nope"); ok(bad.status === 404, "unknown path 404");
-} finally { child.kill("SIGTERM"); wss.close(); }
+} finally { child.kill("SIGTERM"); }
 await new Promise(r => setTimeout(r, 500));
+
+/* ---------------- /pf pump.fun proxy against a fake upstream (second instance, API_KEY set) */
+const UP_PORT = 18903, PF_PORT = 18904;
+const upHits = []; let upMode = "ok";
+const up = http.createServer((req, res) => {
+  upHits.push({ url:req.url, headers:req.headers });
+  if (upMode === "429") { res.writeHead(429, { "Content-Type":"application/json", "Retry-After":"7" }); return res.end('{"error":"slow down"}'); }
+  setTimeout(() => { res.writeHead(200, { "Content-Type":"application/json; charset=utf-8" }); res.end(JSON.stringify({ path:req.url, n:upHits.length })); }, 150);
+});
+await new Promise(r => up.listen(UP_PORT, r));
+const child2 = spawn(process.execPath, ["server.js"], { env:{ ...process.env, POOL_NO_START:"", PORT:String(PF_PORT), RPC_WS:`ws://127.0.0.1:${WS_PORT}`, DATA_DIR:"./data-test2", ALLOWED_ORIGINS:"https://cain.finance", API_KEY:"secret", PF_UPSTREAM:`http://127.0.0.1:${UP_PORT}/` }, stdio:["ignore", "pipe", "pipe"] });
+child2.stderr.on("data", d => process.stderr.write(d));
+await new Promise(r => setTimeout(r, 1200));
+const pf = async (q, init) => { const r = await fetch(`http://127.0.0.1:${PF_PORT}${q}`, init); return { status:r.status, headers:r.headers, body:(r.headers.get("content-type") || "").includes("json") ? await r.json() : await r.text() }; };
+const ID = "3f2b8c1e-9a4d-4e7f-8b6a-1c2d3e4f5a6b", TOK = "1733100000000:3f2b8c1e-9a4d-4e7f-8b6a-1c2d3e4f5a6b";
+const last = () => upHits[upHits.length - 1]?.url;
+try {
+  const ORIG = { headers:{ Origin:"https://cain.finance" } };
+  let r = await pf(`/pf/home-feed/new?pageToken=${encodeURIComponent(TOK)}&chain=solana&junk=1`, ORIG);
+  ok(r.status === 200 && last() === `/home-feed/new?pageToken=${encodeURIComponent(TOK)}&chain=solana`, `home-feed/new forwards path+query, drops unknown params (${last()})`);
+  ok(r.headers.get("access-control-allow-origin") === "https://cain.finance" && /X-Proxy-Cache/.test(r.headers.get("access-control-expose-headers") || ""), "/pf CORS allow + expose headers for https://cain.finance");
+  ok(r.headers.get("x-proxy-cache") === "MISS", "first call is a cache MISS");
+  const hd = upHits[upHits.length - 1].headers;
+  ok(hd.origin === "https://pump.fun" && hd.referer === "https://pump.fun/" && hd.accept === "application/json" && /Chrome\//.test(hd["user-agent"]), "upstream gets pump.fun Origin/Referer/Accept/Chrome UA");
+  r = await pf("/pf/home-feed/new"); ok(r.status === 200 && last() === "/home-feed/new", "home-feed/new without params");
+  r = await pf(`/pf/callout/${ID}`); ok(r.status === 200 && last() === `/callout/${ID}` && r.body.path === `/callout/${ID}`, "callout/:id forwards");
+  r = await pf(`/pf/callout/list/${ID}?limit=200&sortBy=TIMESTAMP&sortOrder=DESC`); ok(r.status === 200 && last() === `/callout/list/${ID}?limit=200&sortBy=TIMESTAMP&sortOrder=DESC`, "callout/list/:id forwards limit/sortBy/sortOrder");
+  r = await pf("/pf/coins/currently-live?offset=0&limit=48&includeNsfw=false"); ok(r.status === 200 && last() === "/coins/currently-live?offset=0&limit=48&includeNsfw=false", "coins/currently-live forwards");
+  const n0 = upHits.length;
+  r = await pf("/pf/coins/currently-live?offset=0&limit=48&includeNsfw=false"); ok(r.status === 200 && r.headers.get("x-proxy-cache") === "HIT" && upHits.length === n0, "second identical call is a cache HIT (no upstream call)");
+  const n1 = upHits.length;
+  for (const q of ["/pf/home-feed/new?pageToken=abc", "/pf/home-feed/new?chain=SOL", "/pf/callout/not-a-uuid", `/pf/callout/list/${ID}?limit=0`, `/pf/callout/list/${ID}?limit=201`, `/pf/callout/list/${ID}?sortBy=evil`, `/pf/callout/list/${ID}?sortOrder=up`, "/pf/coins/currently-live?offset=10000", "/pf/coins/currently-live?includeNsfw=yes"]) {
+    r = await pf(q); ok(r.status === 400, `400 for ${q}`);
+  }
+  ok(upHits.length === n1, "bad input never reaches upstream");
+  for (const q of ["/pf", "/pf/coins", "/pf/coins/currently-live/x", "/pf/home-feed", "/pf/home-feed/new/x", "/pf/coins/currently-live/"]) { r = await pf(q); ok(r.status === 404, `404 for ${q}`); }
+  ok(upHits.length === n1, "unknown /pf paths never reach upstream");
+  r = await pf(`/pf/callout/${ID}`, { method:"POST" }); ok(r.status === 405, "POST on /pf -> 405");
+  const pre = await pf("/pf/home-feed/new", { method:"OPTIONS", headers:{ Origin:"https://cain.finance", "Access-Control-Request-Method":"GET" } });
+  ok(pre.status === 204 && pre.headers.get("access-control-allow-origin") === "https://cain.finance", "OPTIONS preflight on /pf -> 204 with CORS");
+  const n2 = upHits.length, q2 = `/pf/callout/list/${ID}?limit=5`;
+  const [a, b] = await Promise.all([pf(q2), pf(q2)]);
+  ok(a.status === 200 && b.status === 200 && upHits.length === n2 + 1 && a.body.n === b.body.n, `2 concurrent identical calls -> 1 upstream hit (${upHits.length - n2})`);
+  upMode = "429"; const n3 = upHits.length;
+  r = await pf("/pf/coins/currently-live?limit=7");
+  ok(r.status === 429 && r.headers.get("retry-after") === "7" && /Retry-After/.test(r.headers.get("access-control-expose-headers") || "") && r.body.error === "slow down", "429 + Retry-After passed through and exposed");
+  r = await pf("/pf/coins/currently-live?limit=7"); ok(r.status === 429 && upHits.length === n3 + 2 && r.headers.get("x-proxy-cache") === "MISS", "429 is not cached");
+  upMode = "ok";
+  await new Promise(res => up.close(res)); up.closeAllConnections?.();
+  r = await pf("/pf/coins/currently-live?limit=9"); ok(r.status === 502 && r.body.ok === false && typeof r.body.error === "string", `upstream down -> 502 (${r.body.error})`);
+  r = await pf("/health"); ok(r.status === 200 && r.body.ok === true, "/health unaffected");
+  r = await pf("/wallets?limit=1"); ok(r.status === 401, "/wallets still requires API_KEY when set");
+  r = await pf("/wallets?limit=1&key=secret"); ok(r.status === 200 && r.body.ok === true, "/wallets works with key");
+  const many = await Promise.all(Array.from({ length:130 }, () => pf("/pf/nope")));
+  ok(many.filter(x => x.status === 429).length >= 1 && many.filter(x => x.status === 404).length <= 120, "per-IP rate limit kicks in after 120 requests / 10 s");
+} finally { child2.kill("SIGTERM"); wss.close(); up.close(); }
+await new Promise(r => setTimeout(r, 500));
+for (const d of ["./data-test", "./data-test2"]) fs.rmSync(d, { recursive:true, force:true });
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

@@ -11,6 +11,7 @@
 //   GET  /wallets?limit=500&sinceSec=3600&filter=standard&minTrades=1&minSol=0&sort=recent&format=json
 //   POST /wallets  {limit, sinceSec, filter, minTrades, minSol, sort, exclude:[...]}
 //   GET  /stats                       counts by flag
+//   GET  /pf/...                      read-only pump.fun pass-through (CORS proxy fallback for the page, no key)
 //
 // Config (environment variables, all optional): see README.md.
 
@@ -37,10 +38,11 @@ const CONFIG = {
   apiKey: env("API_KEY", ""),                    // optional: require ?key=... on /wallets and /stats
   dataDir: env("DATA_DIR", "./data"),            // snapshot location (Render free disks reset on redeploy; that's fine)
   snapshotMin: num("SNAPSHOT_MIN", 5),
-  selfPingUrl: env("SELF_PING_URL", ""),         // e.g. https://your-service.onrender.com/health (keeps a free instance awake)
+  selfPingUrl: env("SELF_PING_URL", process.env.RENDER_EXTERNAL_URL ? process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, "") + "/health" : ""),   // Render sets RENDER_EXTERNAL_URL, so keep-alive is automatic there
   botTradesPerMin: num("BOT_TRADES_PER_MIN", 30),
   botCoinsPerMin: num("BOT_COINS_PER_MIN", 15),
   bundleMin: num("BUNDLE_MIN", 3),               // this many non-creator buyers in the launch slot = bundle
+  pfUpstream: env("PF_UPSTREAM", "https://frontend-api-v3.pump.fun").replace(/\/+$/, ""),   // /pf proxy target
 };
 
 const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
@@ -181,7 +183,7 @@ function connect() {
       if (!l.startsWith("Program data: ")) continue;
       let b; try { b = Buffer.from(l.slice(14), "base64"); } catch { continue; }
       stats.events++; stats.lastEventAt = now;
-      if (amm) { const e = decodeAmm(b); if (e) { stats.trades++; onTrade(e.user, null, e.sol, e.isBuy, null, now); } continue; }
+      if (amm) { const e = decodeAmm(b); if (e) { stats.trades++; onTrade(e.user, e.pool, e.sol, e.isBuy, null, now); } continue; }   // pool stands in for the coin (distinct-coin + bot checks); no slot, so no sniper check
       const e = decodePump(b); if (!e) continue;
       if (e.t === "create") onCreate(e, slot, now);
       else { stats.trades++; onTrade(e.user, e.mint, e.sol, e.isBuy, slot, now); }
@@ -252,10 +254,83 @@ function toCsv(r) {
   return "address,trades,buys,sells,sol_volume,coins,first_seen,last_seen,flags\n" +
     r.wallets.map(w => [w.address, w.trades, w.buys, w.sells, w.sol, w.coins, new Date(w.first).toISOString(), new Date(w.last).toISOString(), w.flags.join("|")].join(",")).join("\n") + "\n";
 }
+/* ------------------------------------------------------------------ pump.fun proxy (/pf) */
+// Read-only pass-through for a few pump.fun endpoints the page cannot call cross-origin.
+// Strict allowlist, 3 s memory cache, in-flight coalescing, per-IP rate limit.
+const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const PF_ROUTES = [   // [path regex, query param rules]
+  [/^\/home-feed\/new$/, { pageToken:/^[0-9]{10,20}:[0-9a-f-]{36}$/, chain:/^[a-z]{2,20}$/ }],
+  [/^\/callout\/list\/([^/]+)$/, { limit:/^(?:[1-9]\d?|1\d\d|200)$/, sortBy:/^(?:TIMESTAMP|createdAt|created_at|timestamp|likes|score|marketCap|market_cap)$/, sortOrder:/^(?:asc|desc|ASC|DESC)$/ }],
+  [/^\/callout\/([^/]+)$/, {}],
+  [/^\/coins\/currently-live$/, { offset:/^\d{1,4}$/, limit:/^\d{1,4}$/, includeNsfw:/^(?:true|false)$/ }],
+];
+const PF_HEADERS = { "Accept":"application/json", "Origin":"https://pump.fun", "Referer":"https://pump.fun/",
+  "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" };
+const pfCache = new Map(), pfInflight = new Map(), pfHits = new Map();
+function pfTarget(pathname, params) {   // -> upstream URL, or {status, error}
+  const sub = pathname.slice(3);
+  for (const [re, rules] of PF_ROUTES) {
+    const m = re.exec(sub); if (!m) continue;
+    if (m[1] !== undefined && !UUID.test(m[1])) return { status:400, error:"bad id" };
+    const out = new URLSearchParams();
+    for (const [k, rx] of Object.entries(rules)) {
+      const v = params.get(k); if (v == null || v === "") continue;
+      if (!rx.test(v)) return { status:400, error:"bad " + k };
+      out.set(k, v);
+    }
+    const q = out.toString();
+    return CONFIG.pfUpstream + sub + (q ? "?" + q : "");
+  }
+  return { status:404, error:"not found" };
+}
+function pfLimited(req) {   // 120 requests / 10 s per IP, fixed window
+  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "?", now = Date.now();
+  let e = pfHits.get(ip);
+  if (!e || now - e.t >= 10000) { if (pfHits.size >= 20000) pfHits.clear(); e = { t:now, n:0 }; pfHits.set(ip, e); }
+  return ++e.n > 120;
+}
+async function pfUpstream(target) {
+  const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 10000);
+  try {
+    const r = await fetch(target, { headers:PF_HEADERS, signal:ac.signal });
+    const body = Buffer.from(await r.arrayBuffer());
+    return { status:r.status, type:r.headers.get("content-type") || "application/json", retryAfter:r.headers.get("retry-after"), body };
+  } finally { clearTimeout(timer); }
+}
+function pfGet(target) {   // cached / coalesced upstream call -> [result, "HIT" | "MISS"]
+  const now = Date.now(), c = pfCache.get(target);
+  if (c && c.exp > now) return Promise.resolve([c.r, "HIT"]);
+  let p = pfInflight.get(target);
+  if (!p) {
+    p = pfUpstream(target).then(r => {
+      if (r.status >= 200 && r.status < 300) {
+        if (pfCache.size >= 300) { for (const [k, v] of pfCache) if (v.exp <= Date.now()) pfCache.delete(k); if (pfCache.size >= 300) pfCache.clear(); }
+        pfCache.set(target, { r, exp:Date.now() + 3000 });
+      }
+      return r;
+    }).finally(() => pfInflight.delete(target));
+    pfInflight.set(target, p);
+  }
+  return p.then(r => [r, "MISS"]);
+}
+async function pfProxy(req, res, url, h) {
+  const hh = { ...h, "Access-Control-Expose-Headers":"Retry-After, X-Proxy-Cache" };
+  if (req.method !== "GET") return send(res, 405, { ok:false, error:"method not allowed" }, hh);
+  if (pfLimited(req)) return send(res, 429, { ok:false, error:"rate limited" }, { ...hh, "Retry-After":"10" });
+  const target = pfTarget(url.pathname, url.searchParams);
+  if (typeof target !== "string") return send(res, target.status, { ok:false, error:target.error }, hh);
+  try {
+    const [r, cache] = await pfGet(target);
+    res.writeHead(r.status, { ...hh, "Content-Type":r.type, "Cache-Control":"no-store", "X-Proxy-Cache":cache, ...(r.retryAfter ? { "Retry-After":r.retryAfter } : {}) });
+    res.end(r.body);
+  } catch (err) { send(res, 502, { ok:false, error:"upstream failed: " + (err?.name === "AbortError" ? "timeout" : String(err?.message || err)) }, hh); }
+}
+
 const server = http.createServer((req, res) => {
   const h = cors(req), url = new URL(req.url, "http://x");
   if (req.method === "OPTIONS") { res.writeHead(204, h); return res.end(); }
   const authed = !CONFIG.apiKey || url.searchParams.get("key") === CONFIG.apiKey;
+  if (url.pathname === "/pf" || url.pathname.startsWith("/pf/")) return void pfProxy(req, res, url, h).catch(() => { try { res.destroy(); } catch {} });
   try {
     if (url.pathname === "/" || url.pathname === "/health") return send(res, 200, health(), h);
     if (url.pathname === "/stats") return authed ? send(res, 200, flagStats(), h) : send(res, 401, { ok:false, error:"bad or missing key" }, h);
@@ -304,7 +379,7 @@ setInterval(() => { const d = stats.events - lastEvents; lastEvents = stats.even
 setInterval(prune, 60000).unref();
 setInterval(saveSnapshot, CONFIG.snapshotMin * 60000).unref();
 setInterval(() => { if (stats.connected && stats.lastEventAt && Date.now() - stats.lastEventAt > 120000) { log("no events for 2 min, reconnecting"); try { ws?.terminate(); } catch {} } }, 30000).unref();
-if (CONFIG.selfPingUrl) setInterval(() => { fetch(CONFIG.selfPingUrl).catch(() => {}); }, 10 * 60000).unref();
+if (CONFIG.selfPingUrl) { log("keep-alive ping: " + CONFIG.selfPingUrl); setInterval(() => { fetch(CONFIG.selfPingUrl).catch(() => {}); }, 10 * 60000).unref(); }
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { log(sig + ": saving snapshot"); saveSnapshot(); process.exit(0); });
 
 export { decodePump, decodeAmm, b58, query, onTrade, onCreate, wallets, coins };   // for tests
