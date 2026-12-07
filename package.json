@@ -1,7 +1,7 @@
 {
   "name": "cain-wallet-pool",
   "version": "1.0.0",
-  "description": "Always-on collector of active pump.fun trader wallets for the Cain Finance PumpFunQuant Airdrop page",
+  "description": "On-demand collector of active pump.fun trader wallets for the Cain Finance PumpFunQuant Airdrop page",
   "type": "module",
   "main": "server.js",
   "scripts": {

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { WebSocketServer } from "ws";
 
 process.env.POOL_NO_START = "1";
-for (const d of ["./data-test", "./data-test2"]) fs.rmSync(d, { recursive:true, force:true });   // no stale snapshots from earlier runs
+for (const d of ["./data-test", "./data-test2", "./data-test3"]) fs.rmSync(d, { recursive:true, force:true });   // no stale snapshots from earlier runs
 const { decodePump, decodeAmm, b58 } = await import("./server.js");
 
 let fails = 0;
@@ -66,13 +66,16 @@ wss.on("connection", sock => {
   });
 });
 
-const child = spawn(process.execPath, ["server.js"], { env:{ ...process.env, POOL_NO_START:"", PORT:String(HTTP_PORT), RPC_WS:`ws://127.0.0.1:${WS_PORT}`, DATA_DIR:"./data-test", ALLOWED_ORIGINS:"https://cain.finance" }, stdio:["ignore", "pipe", "pipe"] });
+const child = spawn(process.execPath, ["server.js"], { env:{ ...process.env, POOL_NO_START:"", PORT:String(HTTP_PORT), RPC_WS:`ws://127.0.0.1:${WS_PORT}`, DATA_DIR:"./data-test", LISTEN_SEC:"3", ALLOWED_ORIGINS:"https://cain.finance" }, stdio:["ignore", "pipe", "pipe"] });
 child.stderr.on("data", d => process.stderr.write(d));
-await new Promise(r => setTimeout(r, 1800));
+await new Promise(r => setTimeout(r, 800));
 const get = async (q, init) => { const r = await fetch(`http://127.0.0.1:${HTTP_PORT}${q}`, init); return { status:r.status, headers:r.headers, body:(r.headers.get("content-type") || "").includes("json") ? await r.json() : await r.text() }; };
 try {
+  ok((await get("/wallets?limit=1")).body.count === 1, "first /wallets request opens the stream and waits for data");
+  await new Promise(r => setTimeout(r, 1000));
   const h = await get("/health");
   ok(h.status === 200 && h.body.connected === true && h.body.wallets >= 600, `health: connected, ${h.body.wallets} wallets`);
+  await new Promise(r => setTimeout(r, 2500));   // let the fetch finish
   const s = await get("/wallets?limit=1000&filter=standard", { headers:{ Origin:"https://cain.finance" } });
   const addrs = new Set(s.body.wallets.map(w => w.address));
   ok(s.headers.get("access-control-allow-origin") === "https://cain.finance", "CORS allows https://cain.finance");
@@ -89,9 +92,47 @@ try {
   const pre = await get("/wallets", { method:"OPTIONS", headers:{ Origin:"https://cain.finance", "Access-Control-Request-Method":"POST" } });
   ok(pre.status === 204, "CORS preflight answered");
   const c = await get("/wallets?limit=3&format=csv"); ok(typeof c.body === "string" && c.body.startsWith("address,") && c.body.trim().split("\n").length === 4, "CSV export");
+  const nul = await get("/wallets", { method:"POST", body:"null" }); ok(nul.status === 500 && (await get("/health")).status === 200, "POST null body is an error, not a crash");
   const bad = await get("/nope"); ok(bad.status === 404, "unknown path 404");
 } finally { child.kill("SIGTERM"); }
 await new Promise(r => setTimeout(r, 500));
+
+/* ---------------- on demand: only /wallets opens the stream (2 s per fetch, 3 s cooldown) */
+{
+  const W_WS = 18905, W_HTTP = 18906, conns = [], W_CREATOR = key(); let live = 0, refuse = false;
+  const w = new WebSocketServer({ port:W_WS });
+  w.on("connection", sock => {
+    const c = { at:Date.now(), end:0 }; conns.push(c); live++;
+    let t; sock.on("close", () => { c.end = Date.now(); live--; clearInterval(t); });
+    sock.on("message", m => { const j = JSON.parse(m);
+      if (refuse && j.id === 1) return sock.send(JSON.stringify({ jsonrpc:"2.0", id:1, error:{ message:"busy" } }));
+      sock.send(JSON.stringify({ jsonrpc:"2.0", id:j.id, result:j.id }));
+      if (j.id === 1) t = setInterval(() => sock.send(note(1, [tradeEv(key(), key(), W_CREATOR, 1e8, true)])), 50); });
+  });
+  const until = async (f, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await new Promise(r => setTimeout(r, 25)); } return false; };
+  const child3 = spawn(process.execPath, ["server.js"], { env:{ ...process.env, POOL_NO_START:"", PORT:String(W_HTTP), RPC_WS:`ws://127.0.0.1:${W_WS}`, DATA_DIR:"./data-test3", LISTEN_SEC:"2", REFRESH_MIN:"0.05", API_KEY:"k" }, stdio:["ignore", "pipe", "pipe"] });
+  child3.stderr.on("data", d => process.stderr.write(d));
+  const j = async q => (await fetch(`http://127.0.0.1:${W_HTTP}${q}`)).json();
+  try {
+    const nap = ms => new Promise(r => setTimeout(r, ms)), W = "/wallets?key=k&limit=1000";
+    await nap(800); await j("/health"); await j("/stats?key=k"); await j("/wallets?limit=5"); await nap(700);
+    ok(conns.length === 0, "no stream at startup, on /health, /stats or a /wallets request without the key");
+    const t0 = Date.now(), [a, b] = await Promise.all([j(W), j(W)]), took = Date.now() - t0;
+    ok(conns.length === 1 && a.count > 25 && b.count > 25 && took < 5000, `two requests share one fetch and get fresh wallets (${a.count}, ${took} ms)`);
+    ok(await until(() => live === 0, 3000) && conns[0].end - conns[0].at > 1500 && conns[0].end - conns[0].at < 3000, `stream closes after LISTEN_SEC (${conns[0].end - conns[0].at} ms)`);
+    const t1 = Date.now(), q = await j(W), h = await j("/health");
+    ok(q.count > 25 && Date.now() - t1 < 500 && conns.length === 1, `inside REFRESH_MIN: answered from memory at once, no new stream (${q.count} wallets)`);
+    ok(h.connected === false && h.lastFetchAgoSec != null && h.reconnects === 0, "health shows the stream closed, not as a reconnect");
+    const all = await j(W + "&filter=none");
+    ok(h.wallets === all.count + 1 && !all.wallets.some(x => x.address === b58(W_CREATOR)), "creator named by a trade is flagged without counting as a trader");
+    await nap(3500); ok(conns.length === 1, "stays closed after REFRESH_MIN until someone asks");
+    const t2 = Date.now(), f = await j("/wallets?key=k&limit=5");
+    ok(f.count === 5 && Date.now() - t2 < 500 && await until(() => conns.length === 2, 1000), "enough wallets in memory: instant answer, refresh runs in the background");
+    await until(() => live === 0, 4000); await nap(3200); refuse = true; const n = conns.length; j(W).catch(() => {});
+    ok(await until(() => conns.length >= n + 2, 5000) && conns[n].end - conns[n].at < 1000, "refused subscription drops the connection and retries");
+  } finally { child3.kill("SIGTERM"); w.close(); }
+  await new Promise(r => setTimeout(r, 300));
+}
 
 /* ---------------- /pf pump.fun proxy against a fake upstream (second instance, API_KEY set) */
 const UP_PORT = 18903, PF_PORT = 18904;
@@ -149,6 +190,6 @@ try {
   ok(many.filter(x => x.status === 429).length >= 1 && many.filter(x => x.status === 404).length <= 120, "per-IP rate limit kicks in after 120 requests / 10 s");
 } finally { child2.kill("SIGTERM"); wss.close(); up.close(); }
 await new Promise(r => setTimeout(r, 500));
-for (const d of ["./data-test", "./data-test2"]) fs.rmSync(d, { recursive:true, force:true });
+for (const d of ["./data-test", "./data-test2", "./data-test3"]) fs.rmSync(d, { recursive:true, force:true });
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

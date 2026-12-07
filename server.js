@@ -1,9 +1,11 @@
 // Cain Finance · Wallet Pool
-// Always-on collector of active pump.fun trader wallets for the PumpFunQuant Airdrop page.
+// Collector of active pump.fun trader wallets for the PumpFunQuant Airdrop page.
 //
 // It listens to the same Solana `logsSubscribe` stream the page uses (pump.fun bonding curve
 // + PumpSwap), decodes every trade, keeps per-wallet stats in memory, tags snipers, bundles,
 // creators, high-frequency bots and exchanges, and serves the filtered list over HTTP.
+// The stream is ~2.5 MB/s inbound, and the TCP ACKs for it count as outbound bandwidth, so it
+// connects only on demand: a /wallets request opens it for LISTEN_SEC, at most once per REFRESH_MIN.
 // No private keys, no sending: it only reads public on-chain data.
 //
 // Endpoints (CORS for ALLOWED_ORIGINS):
@@ -25,11 +27,13 @@ const env = (k, d) => (process.env[k] ?? "").trim() || d;
 const num = (k, d) => { const v = Number(process.env[k]); return Number.isFinite(v) && v > 0 ? v : d; };
 const CONFIG = {
   port: num("PORT", 10000),
-  // Same default endpoint as the PumpFunQuant page. For 24/7 use, a dedicated RPC WebSocket
+  // Same default endpoint as the PumpFunQuant page. A dedicated RPC WebSocket
   // (Helius, Triton, QuickNode...) is more reliable: set RPC_WS.
   rpcWs: env("RPC_WS", "wss://rpc.walletconnect.org/v1/?chainId=solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp&projectId=1b446d8bfbc011456375ba38db461186"),
   commitment: env("COMMITMENT", "processed") === "confirmed" ? "confirmed" : "processed",
   trackAmm: env("TRACK_AMM", "1") !== "0",
+  listenSec: num("LISTEN_SEC", 60),              // a /wallets request opens the stream for this long...
+  refreshMin: num("REFRESH_MIN", 10),            // ...unless the last fetch ended less than this many minutes ago
   windowHours: num("WINDOW_HOURS", 24),          // forget wallets idle longer than this
   maxWallets: num("MAX_WALLETS", 250000),        // hard cap (oldest dropped first); ~100 MB at the cap
   maxCoins: num("MAX_COINS", 40000),
@@ -118,12 +122,16 @@ function decodeAmm(b) {
 // Maps keep insertion order; every update re-inserts, so the oldest-touched entries sit first.
 const wallets = new Map();   // addr -> {f, l, n, b, s, v, c, cs:[recent mints], sn, bd, cr, bot, mb, mc, mm:[mints this minute]}
 const coins = new Map();     // mint -> {slot, creator, at, snip:[wallets]}
-const stats = { started:Date.now(), events:0, trades:0, rate:0, lastEventAt:0, connected:false, reconnects:0, lastError:"" };
+const stats = { started:Date.now(), events:0, trades:0, rate:0, rxBytes:0, lastEventAt:0, connectedAt:0, connected:false, reconnects:0, lastError:"" };
 
+// Per-minute bot counts start with the fetch, not the clock, so a 60 s fetch is one full minute.
+let fetchStart = 0;
+const minuteOf = now => fetchStart + Math.floor((now - fetchStart) / 60000) * 60000;
+const newWallet = now => ({ f:now, l:now, n:0, b:0, s:0, v:0, c:0, cs:[], sn:0, bd:0, cr:0, bot:0, mb:0, mc:0, mm:null });
 function touch(addr, now) {
   let w = wallets.get(addr);
   if (w) wallets.delete(addr);
-  else w = { f:now, l:now, n:0, b:0, s:0, v:0, c:0, cs:[], sn:0, bd:0, cr:0, bot:0, mb:0, mc:0, mm:null };
+  else w = newWallet(now);
   wallets.set(addr, w); w.l = now; return w;
 }
 function onTrade(user, mint, solLamports, isBuy, slot, now) {
@@ -131,7 +139,7 @@ function onTrade(user, mint, solLamports, isBuy, slot, now) {
   const w = touch(user, now), sol = solLamports / LAMPORTS;
   w.n++; isBuy ? w.b++ : w.s++; w.v += sol;
   if (mint && !w.cs.includes(mint)) { w.c++; w.cs.push(mint); if (w.cs.length > 8) w.cs.shift(); }
-  const minute = Math.floor(now / 60000);   // high-frequency check: trades and distinct coins per minute
+  const minute = minuteOf(now);   // high-frequency check: trades and distinct coins per minute
   if (w.mb !== minute) { w.mb = minute; w.mc = 0; w.mm = null; }
   w.mc++; if (mint) { const mm = w.mm ||= []; if (mm.length <= CONFIG.botCoinsPerMin && !mm.includes(mint)) mm.push(mint); }
   if (w.mc > CONFIG.botTradesPerMin || (w.mm && w.mm.length > CONFIG.botCoinsPerMin)) w.bot = now;
@@ -149,33 +157,63 @@ function onCreate(e, slot, now) {
   coins.set(e.mint, { slot, creator:e.creator, at:now, snip:[] });
   for (const a of new Set([e.creator, e.user])) if (isAddr(a) && !PROGRAMS.has(a)) touch(a, now).cr = now;
 }
+// Every bonding-curve trade names the coin's creator, so creators are flagged even when the launch
+// itself happened between fetches. Not touch(): someone else's trade isn't their activity.
+function markCreator(a, now) {
+  if (!isAddr(a) || PROGRAMS.has(a)) return;
+  let w = wallets.get(a); if (!w) wallets.set(a, w = newWallet(now));
+  w.cr = now;
+}
 
 function prune() {
   const now = Date.now(), cutoff = now - CONFIG.windowHours * 3600e3;
-  const minute = Math.floor(now / 60000); for (const w of wallets.values()) if (w.mm && w.mb !== minute) w.mm = null;
+  const minute = minuteOf(now); for (const w of wallets.values()) if (w.mm && w.mb !== minute) w.mm = null;
   for (const [a, w] of wallets) { if (w.l >= cutoff && wallets.size <= CONFIG.maxWallets) break; wallets.delete(a); }
   const coinCut = now - 2 * 3600e3;
   for (const [m, c] of coins) { if (c.at >= coinCut && coins.size <= CONFIG.maxCoins) break; coins.delete(m); }
 }
 
 /* ------------------------------------------------------------------ stream */
-let ws = null, backoff = 1, subPump = null, subAmm = null, pingTimer = null;
+const LISTEN_MS = CONFIG.listenSec * 1000, REFRESH_MS = CONFIG.refreshMin * 60000;
+let ws = null, backoff = 1, subAmm = null, pingTimer = null, retryTimer = null, fetchTimer = null;
+let fetching = false, fetchLive = false, lastFetchAt = 0;   // lastFetchAt: end of the last fetch that went live
+function startFetch() {   // the only thing that opens the stream; called by /wallets
+  if (fetching || Date.now() - lastFetchAt < REFRESH_MS) return;
+  fetching = true; fetchLive = false; backoff = 1;
+  fetchTimer = setTimeout(endFetch, LISTEN_MS + 60000);   // give up if the stream never goes live
+  connect();
+}
+function streamLive() {
+  stats.connected = true; stats.connectedAt = Date.now(); backoff = 1; log("stream live");
+  if (fetchLive) return;   // a reconnect doesn't extend the fetch
+  fetchLive = true; fetchStart = stats.connectedAt; clearTimeout(fetchTimer); fetchTimer = setTimeout(endFetch, LISTEN_MS);
+}
+function endFetch() {
+  const old = ws; ws = null; subAmm = null; stats.connected = fetching = false;   // ws = null first: the old socket's close event must not reconnect
+  clearTimeout(fetchTimer); clearTimeout(retryTimer); clearInterval(pingTimer);
+  try { old?.terminate(); } catch {}
+  if (fetchLive) lastFetchAt = Date.now();   // a failed fetch doesn't count: the next request tries again
+  log(`${fetchLive ? "fetch done" : "stream never went live"}, ${wallets.size} wallets, disconnected until the next /wallets request`);
+}
 function connect() {
   stats.connected = false;
-  try { ws = new WebSocket(CONFIG.rpcWs, { perMessageDeflate:false, maxPayload:8 * 1024 * 1024 }); }
+  let sock;   // compression is offered; endpoints that don't support it just decline
+  try { sock = ws = new WebSocket(CONFIG.rpcWs, { perMessageDeflate:true, maxPayload:8 * 1024 * 1024 }); }
   catch (err) { stats.lastError = "bad RPC_WS: " + err.message; return retry(); }
-  ws.on("open", () => {
-    ws.send(JSON.stringify({ jsonrpc:"2.0", id:1, method:"logsSubscribe", params:[{ mentions:[PUMP] }, { commitment:CONFIG.commitment }] }));
-    if (CONFIG.trackAmm) ws.send(JSON.stringify({ jsonrpc:"2.0", id:2, method:"logsSubscribe", params:[{ mentions:[PUMP_AMM] }, { commitment:CONFIG.commitment }] }));
+  sock.on("open", () => {
+    sock.send(JSON.stringify({ jsonrpc:"2.0", id:1, method:"logsSubscribe", params:[{ mentions:[PUMP] }, { commitment:CONFIG.commitment }] }));
+    if (CONFIG.trackAmm) sock.send(JSON.stringify({ jsonrpc:"2.0", id:2, method:"logsSubscribe", params:[{ mentions:[PUMP_AMM] }, { commitment:CONFIG.commitment }] }));
     clearInterval(pingTimer);
-    pingTimer = setInterval(() => { try { ws.readyState === 1 && ws.ping(); } catch {} }, 30000);
+    pingTimer = setInterval(() => { try { sock.readyState === 1 && sock.ping(); } catch {} }, 30000);
   });
-  ws.on("message", buf => {
+  sock.on("message", buf => {
+    if (sock !== ws) return;
+    stats.rxBytes += buf.length;
     const raw = buf.toString();
     // Most notifications are failed transactions: drop them before JSON.parse (same trick as the page)
     if (raw.charCodeAt(2) === 106 && raw.indexOf('"err":null') < 0 && raw.indexOf('"logsNotification"') > 0) return;
     let m; try { m = JSON.parse(raw); } catch { return; }
-    if (m.id === 1) { if (m.error) { stats.lastError = "subscribe refused: " + (m.error.message || ""); return; } subPump = m.result; stats.connected = true; backoff = 1; log("stream live"); return; }
+    if (m.id === 1) { if (m.error) { stats.lastError = "subscribe refused: " + (m.error.message || ""); sock.terminate(); return; } streamLive(); return; }
     if (m.id === 2) { if (!m.error) subAmm = m.result; return; }
     const v = m.params?.result?.value; if (!v || v.err) return;
     const now = Date.now(), slot = m.params?.result?.context?.slot ?? null, amm = subAmm != null && m.params.subscription === subAmm;
@@ -186,15 +224,15 @@ function connect() {
       if (amm) { const e = decodeAmm(b); if (e) { stats.trades++; onTrade(e.user, e.pool, e.sol, e.isBuy, null, now); } continue; }   // pool stands in for the coin (distinct-coin + bot checks); no slot, so no sniper check
       const e = decodePump(b); if (!e) continue;
       if (e.t === "create") onCreate(e, slot, now);
-      else { stats.trades++; onTrade(e.user, e.mint, e.sol, e.isBuy, slot, now); }
+      else { stats.trades++; onTrade(e.user, e.mint, e.sol, e.isBuy, slot, now); markCreator(e.creator, now); }
     }
   });
-  ws.on("error", err => { stats.lastError = "stream error: " + (err?.message || err); });
-  ws.on("close", () => { stats.connected = false; clearInterval(pingTimer); subPump = subAmm = null; retry(); });
+  sock.on("error", err => { if (sock === ws) stats.lastError = "stream error: " + (err?.message || err); });
+  sock.on("close", () => { if (sock !== ws) return; stats.connected = false; clearInterval(pingTimer); subAmm = null; retry(); });
 }
 function retry() {
   stats.reconnects++; const wait = backoff; backoff = Math.min(backoff * 2, 60);
-  log(`stream closed, retrying in ${wait}s`); setTimeout(connect, wait * 1000);
+  log(`stream closed, retrying in ${wait}s`); retryTimer = setTimeout(connect, wait * 1000);
 }
 
 /* ------------------------------------------------------------------ query */
@@ -223,11 +261,11 @@ function query(p) {
   else if (sort === "active") rows.sort((x, y) => y[1].n - x[1].n || y[1].l - x[1].l);
   else rows.sort((x, y) => y[1].v - x[1].v || y[1].l - x[1].l);
   const out = rows.slice(0, limit).map(([a, w]) => ({ address:a, trades:w.n, buys:w.b, sells:w.s, sol:+w.v.toFixed(4), coins:w.c, first:w.f, last:w.l, flags:flagsOf(a, w) }));
-  return { ok:true, filter, sinceSec, total:rows.length, count:out.length, generatedAt:now, wallets:out };
+  return { ok:true, limit, filter, sinceSec, total:rows.length, count:out.length, generatedAt:now, wallets:out };
 }
 function health() {
   const now = Date.now();
-  return { ok:true, connected:stats.connected, wallets:wallets.size, coins:coins.size, eventsPerSec:+stats.rate.toFixed(1),
+  return { ok:true, connected:stats.connected, lastFetchAgoSec:lastFetchAt ? Math.round((now - lastFetchAt) / 1000) : null, streamMB:Math.round(stats.rxBytes / 1e6), wallets:wallets.size, coins:coins.size, eventsPerSec:+stats.rate.toFixed(1),
     lastEventAgoSec:stats.lastEventAt ? Math.round((now - stats.lastEventAt) / 1000) : null, uptimeSec:Math.round((now - stats.started) / 1000),
     reconnects:stats.reconnects, lastError:stats.lastError || null, memoryMB:Math.round(process.memoryUsage().rss / 1048576), windowHours:CONFIG.windowHours };
 }
@@ -326,6 +364,7 @@ async function pfProxy(req, res, url, h) {
   } catch (err) { send(res, 502, { ok:false, error:"upstream failed: " + (err?.name === "AbortError" ? "timeout" : String(err?.message || err)) }, hh); }
 }
 
+const WAIT_MS = 4000;
 const server = http.createServer((req, res) => {
   const h = cors(req), url = new URL(req.url, "http://x");
   if (req.method === "OPTIONS") { res.writeHead(204, h); return res.end(); }
@@ -336,16 +375,21 @@ const server = http.createServer((req, res) => {
     if (url.pathname === "/stats") return authed ? send(res, 200, flagStats(), h) : send(res, 401, { ok:false, error:"bad or missing key" }, h);
     if (url.pathname === "/wallets") {
       if (!authed) return send(res, 401, { ok:false, error:"bad or missing key" }, h);
-      const reply = p => {
-        const r = query(p), fmt = url.searchParams.get("format");
+      const reply = async p => {
+        // Short on wallets while the stream is open: collect for a few seconds first (the page gives up after 6 s).
+        const until = Date.now() + WAIT_MS; let r = query(p);
+        startFetch();
+        while (fetching && r.count < r.limit && Date.now() < until && !res.destroyed) { await new Promise(ok => setTimeout(ok, 250)); r = query(p); }
+        const fmt = url.searchParams.get("format");
         if (fmt === "csv") return send(res, 200, toCsv(r), { ...h, "Content-Disposition":"attachment; filename=wallets.csv" }, "text/csv");
         if (fmt === "txt") return send(res, 200, r.wallets.map(w => w.address).join("\n") + "\n", h, "text/plain");
         return send(res, 200, r, h);
       };
-      if (req.method === "GET") return reply(Object.fromEntries(url.searchParams));
+      const fail = err => { if (!res.headersSent) send(res, 500, { ok:false, error:String(err?.message || err) }, h); };
+      if (req.method === "GET") return void reply(Object.fromEntries(url.searchParams)).catch(fail);
       if (req.method === "POST") {
         let body = ""; req.on("data", c => { body += c; if (body.length > 4e6) req.destroy(); });
-        req.on("end", () => { let p; try { p = JSON.parse(body || "{}"); } catch { return send(res, 400, { ok:false, error:"invalid JSON" }, h); } reply(p); });
+        req.on("end", () => { let p; try { p = JSON.parse(body || "{}"); } catch { return send(res, 400, { ok:false, error:"invalid JSON" }, h); } reply(p).catch(fail); });
         return;
       }
       return send(res, 405, { ok:false, error:"method not allowed" }, h);
@@ -375,10 +419,10 @@ function loadSnapshot() {
 function log(s) { console.log(new Date().toISOString(), s); }
 
 let lastEvents = 0;
-setInterval(() => { const d = stats.events - lastEvents; lastEvents = stats.events; stats.rate = stats.rate ? stats.rate * 0.7 + (d / 5) * 0.3 : d / 5; }, 5000).unref();
+setInterval(() => { const d = stats.events - lastEvents; lastEvents = stats.events; if (stats.connected) stats.rate = stats.rate ? stats.rate * 0.7 + (d / 5) * 0.3 : d / 5; }, 5000).unref();
 setInterval(prune, 60000).unref();
 setInterval(saveSnapshot, CONFIG.snapshotMin * 60000).unref();
-setInterval(() => { if (stats.connected && stats.lastEventAt && Date.now() - stats.lastEventAt > 120000) { log("no events for 2 min, reconnecting"); try { ws?.terminate(); } catch {} } }, 30000).unref();
+setInterval(() => { if (stats.connected && Date.now() - Math.max(stats.lastEventAt, stats.connectedAt) > 120000) { log("no events for 2 min, reconnecting"); try { ws?.terminate(); } catch {} } }, 30000).unref();
 if (CONFIG.selfPingUrl) { log("keep-alive ping: " + CONFIG.selfPingUrl); setInterval(() => { fetch(CONFIG.selfPingUrl).catch(() => {}); }, 10 * 60000).unref(); }
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { log(sig + ": saving snapshot"); saveSnapshot(); process.exit(0); });
 
@@ -387,5 +431,4 @@ export { decodePump, decodeAmm, b58, query, onTrade, onCreate, wallets, coins };
 if (process.env.POOL_NO_START !== "1") {
   loadSnapshot();
   server.listen(CONFIG.port, () => log(`wallet pool listening on :${CONFIG.port}`));
-  connect();
 }
